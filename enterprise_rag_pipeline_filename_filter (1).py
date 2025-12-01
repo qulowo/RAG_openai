@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -54,6 +55,8 @@ class RAGConfig:
     model: str = "gpt-5"
     max_retries: int = 3
     retry_backoff_sec: float = 1.5
+    # 預設為 None：未指定時將動態建立一次性向量庫，避免混入舊檔案
+    vector_store_id: Optional[str] = None
 
 
 # -------------------------------------------------
@@ -77,30 +80,40 @@ class EnterpriseRAGFileNameFilter:
     """
     企業級 RAG Pipeline，使用指定的向量庫並透過 ``file_id`` 過濾。
 
-    此類別不會建立新的向量庫，而是直接使用預先給定的 ``vector_store_id``。
+    預設情況下會為每次上傳動態建立一次性向量庫，確保檢索僅涵蓋當前檔案；
+    若有指定 ``vector_store_id``（環境變數或 CLI），則可沿用既有向量庫。
     流程：
     1. 上傳文件 → `Files.create()` 取得新的 `file_id`
-    2. 透過 `file_batches.upload_and_poll` 將檔案內容索引進指定的向量庫
+    2. 透過 `file_batches.upload_and_poll` 將同一個 `file_id` 的內容索引進向量庫
     3. 使用 `ask()`，在 File Search tool 的 filters 中比對 ``file_id``
        以限定檢索範圍，只針對當次上傳的檔案。
     """
 
     def __init__(self, client: OpenAI, config: Optional[RAGConfig] = None):
         self.client = client
-        self.config = config or RAGConfig()
-        # 使用固定向量庫 ID，不再新建向量庫。請將下列 ID 替換為你實際的向量庫。
-        self.vector_store_id: str = "vs_69282adc26bc8191b13638d2c2091c34"
-        logger.info("使用指定向量儲存庫 ID：%s", self.vector_store_id)
+        base_config = config or RAGConfig()
 
-    # 保留 _create_vector_store 定義以兼容舊程式，但不再使用
+        # 允許透過環境變數覆寫
+        env_vector_store_id = os.getenv("VECTOR_STORE_ID")
+        if env_vector_store_id:
+            base_config.vector_store_id = env_vector_store_id
+
+        self.config = base_config
+
+        if self.config.vector_store_id:
+            # 已指定向量庫 → 直接使用，方便與既有環境整合
+            self.vector_store_id = self.config.vector_store_id
+            logger.info("使用指定向量儲存庫 ID：%s", self.vector_store_id)
+        else:
+            # 未指定 → 為本次上傳建立一次性向量庫，確保僅索引單一檔案
+            store_name = f"{self.config.store_name}-{int(time.time())}"
+            self.vector_store_id = self._create_vector_store(store_name)
+            logger.info("建立一次性向量庫：%s (%s)", store_name, self.vector_store_id)
+
     def _create_vector_store(self, name: str) -> str:
-        """保留舊版介面，提示不支援新建 vector store。
-
-        在本架構中，vector_store_id 已在 __init__ 指定，請不要再調用此方法。
-        """
-        raise RuntimeError(
-            "本類別固定使用現有向量庫，不支援建立新向量庫。請直接使用指定的 vector_store_id。"
-        )
+        """建立新的向量庫，供單檔檢索使用。"""
+        store = self._call_with_retry(self.client.vector_stores.create, name=name)
+        return store.id
 
     # -------------------------
     # 共用 Retry
@@ -136,11 +149,11 @@ class EnterpriseRAGFileNameFilter:
                 purpose="assistants",
             )
         logger.info("檔案id：%s", uploaded.id)
-        # Step 2：加入向量庫 → 注意：只能傳「純檔案列表」
+        # Step 2：加入向量庫，指定同一個 file_id 以便後續 filters 對應
         self._call_with_retry(
             self.client.vector_stores.file_batches.upload_and_poll,
             self.vector_store_id,
-            files=[filepath],   # ★ 必須是純路徑，不能是 dict
+            files=[{ "file_id": uploaded.id }],
         )
 
         logger.info("完成索引：%s（file_id=%s）", filepath.name, uploaded.id)
@@ -196,9 +209,7 @@ class EnterpriseRAGFileNameFilter:
                     "type": "file_search",
                     "vector_store_ids": [self.vector_store_id],
                     "filters": {
-                        "type": "in",
-                        "key": "file_id",
-                        "value": file_id
+                        "equals": {"file_id": file_id}
                     }
                 },
                 # {
@@ -222,9 +233,16 @@ class EnterpriseRAGFileNameFilter:
 # ==================================================
 # main_with_dict_results：供你的程式直接調用
 # ==================================================
-def main_with_dict_results(file_path: str) -> Dict:
+def main_with_dict_results(file_path: str, *, vector_store_id: Optional[str] = None, model: Optional[str] = None) -> Dict:
     client = OpenAI()
-    pipeline = EnterpriseRAGFileNameFilter(client)
+
+    config = RAGConfig()
+    if vector_store_id:
+        config.vector_store_id = vector_store_id
+    if model:
+        config.model = model
+
+    pipeline = EnterpriseRAGFileNameFilter(client, config=config)
 
     filepath = Path(file_path)
     # 上傳並索引檔案，取得 file_id
@@ -243,10 +261,24 @@ def main_with_dict_results(file_path: str) -> Dict:
     return pipeline.ask(file_id, query_dict)
 
 
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run enterprise RAG pipeline with file_id filter")
+    parser.add_argument("file_path", help="要索引與查詢的檔案路徑")
+    parser.add_argument("--vector-store-id", dest="vector_store_id", help="覆寫預設的向量庫 ID")
+    parser.add_argument("--model", dest="model", help="指定使用的模型（預設來自 RAGConfig）")
+    return parser
+
+
 # ==================================================
 # Run directly
 # ==================================================
 if __name__ == "__main__":
-    file_path = r"file\RFQ_Generator_Project.pdf"
-    result = main_with_dict_results(file_path)
+    parser = build_arg_parser()
+    args = parser.parse_args()
+
+    result = main_with_dict_results(
+        args.file_path,
+        vector_store_id=args.vector_store_id,
+        model=args.model,
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))
